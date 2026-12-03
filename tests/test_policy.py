@@ -1,9 +1,12 @@
 from dataclasses import replace
+from unittest import TestCase
 
 from uniformswap.swap_launches.service import head
 from uniformswap.household_lookup.service import prepare
 from uniformswap.garment_lookup.service import retrieve
 from uniformswap.household_buckets.service import decide
+from uniformswap.household_buckets.buckets_rules import handover_risk
+from uniformswap.handover_health.contracts import Signal
 from uniformswap.handover_health.service import snapshot
 from uniformswap.primitives import Problem, RequestFrame
 from tests import Workspace
@@ -73,3 +76,90 @@ class TestDecision(Workspace):
         result=self.desk.lookup(request,self.reader)
         self.assertEqual(result['rows'],[])
         self.assertEqual(result['metrics']['considered'],0)
+
+
+def exposure(receipt, propensity, at, arm='fitting'):
+    return {'receipt':receipt,'propensity':propensity,'arm':arm,'at':at}
+
+
+def outcome(receipt, success, at):
+    return {'receipt':receipt,'success':success,'at':at}
+
+
+class TestHandoverRisk(TestCase):
+    def test_failure_behind_a_rarer_exposure_carries_more_weight(self):
+        state=Signal(exposure=[exposure('common',1.0,1),exposure('rare',0.1,2)],
+                     outcome=[outcome('common',True,3),outcome('rare',False,4)])
+        risk=handover_risk(state)
+        self.assertEqual((risk.receipts,risk.failures),(2,1))
+        self.assertEqual(risk.rate,10/11)
+
+    def test_one_sparse_exposure_does_not_look_like_a_full_sample(self):
+        state=Signal(exposure=[exposure('only',0.1,1)],outcome=[outcome('only',False,2)])
+        risk=handover_risk(state)
+        self.assertEqual(risk.rate,1.0)
+        self.assertAlmostEqual(risk.effective,1.0)
+
+        whole=Signal(exposure=[exposure(f'r{i}',0.5,i) for i in range(4)],
+                     outcome=[outcome(f'r{i}',False,i+10) for i in range(4)])
+        self.assertAlmostEqual(handover_risk(whole).effective,4.0)
+
+    def test_receipt_without_its_exposure_is_not_counted(self):
+        state=Signal(exposure=[exposure('known',0.5,1)],
+                     outcome=[outcome('known',True,2),outcome('orphan',False,3)])
+        risk=handover_risk(state)
+        self.assertEqual((risk.receipts,risk.failures),(1,0))
+        self.assertEqual(risk.rate,0.0)
+        self.assertEqual(handover_risk(None).rate,None)
+
+    def test_exposure_newer_than_the_outcome_does_not_qualify(self):
+        state=Signal(exposure=[exposure('late',0.5,9)],outcome=[outcome('late',False,4)])
+        self.assertEqual(handover_risk(state).receipts,0)
+
+
+class TestBreakerUsesWeightedEvidence(Workspace):
+    def note(self, kind, label, at, **data):
+        return {'event':f'{kind}-{label}','target':'desk-b','revision':1,'kind':kind,'at':at,'data':data}
+
+    def exposed(self, receipt, at, propensity=0.9):
+        return self.note('exposure',receipt,at,receipt=receipt,arm='fitting',propensity=propensity)
+
+    def judged(self, receipt, at, success):
+        return self.note('outcome',receipt,at,receipt=receipt,success=success)
+
+    def breaker(self, request):
+        self.install_catalog()
+        return self.desk.lookup(request,self.reader)['rows'][0]['reason']
+
+    def test_rare_exposure_failure_alone_does_not_stop_the_fitting_route(self):
+        # A single 10% exposure followed by a failure is one household's evidence;
+        # it must not read as a fully-sampled 100% failure rate.
+        self.install_catalog()
+        self.desk.update(self.exposed('r1',self.at+1,propensity=0.1))
+        self.desk.update(self.judged('r1',self.at+2,False))
+        row=self.desk.lookup({**self.case['normal'],'request':'sparse','at':self.at+90},self.reader)['rows'][0]
+        self.assertEqual(row['reason'],'EXPERIMENT_ARM')
+        self.assertEqual(row['details']['failure_rate'],1.0)
+        self.assertAlmostEqual(row['details']['effective_receipts'],1.0)
+
+    def test_failure_without_a_matching_exposure_is_ignored(self):
+        # The write guard already rejects an outcome that has no exposure; the
+        # estimator additionally keeps such a receipt out of the rate.
+        self.install_catalog()
+        with self.assertRaisesRegex(Problem,'OUTCOME_WITHOUT_PRIOR_EXPOSURE'):
+            self.desk.update(self.judged('ghost',self.at+3,False))
+        for receipt in ('r1','r2'):
+            self.desk.update(self.exposed(receipt,self.at+1))
+            self.desk.update(self.judged(receipt,self.at+2,True))
+        row=self.desk.lookup({**self.case['normal'],'request':'orphan','at':self.at+90},self.reader)['rows'][0]
+        self.assertEqual(row['reason'],'EXPERIMENT_ARM')
+        self.assertEqual(row['details']['failures'],0)
+
+    def test_enough_weighted_evidence_still_opens_the_breaker(self):
+        self.install_catalog()
+        for receipt in ('r1','r2'):
+            self.desk.update(self.exposed(receipt,self.at+1))
+            self.desk.update(self.judged(receipt,self.at+2,False))
+        row=self.desk.lookup({**self.case['normal'],'request':'opens','at':self.at+90},self.reader)['rows'][0]
+        self.assertEqual(row['reason'],'HANDOVER_BREAKER_OPEN')
+        self.assertAlmostEqual(row['details']['effective_receipts'],2.0)

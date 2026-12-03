@@ -1,5 +1,7 @@
-from ..primitives import Problem
+from dataclasses import dataclass
 from hashlib import blake2b
+
+from ..primitives import Problem
 
 from .contracts import allow, refuse
 
@@ -10,14 +12,58 @@ def household_bucket(family, group):
     return int.from_bytes(digest.digest(), 'big') % 10_000
 
 
-def handover_rate(signal):
+@dataclass(frozen=True)
+class HandoverRisk:
+    receipts: int
+    failures: int
+    weight: float
+    effective: float
+    rate: float | None
+
+
+def _latest(entries):
+    """Keep the newest recorded value per receipt across one event kind."""
+    chosen = {}
+    for item in entries:
+        receipt = item['receipt']
+        prior = chosen.get(receipt)
+        if prior is None or item.get('at', 0) >= prior.get('at', 0):
+            chosen[receipt] = item
+    return chosen
+
+
+def handover_risk(signal):
+    """Failure risk over receipts that have a matching exposure.
+
+    Each counted outcome is weighted by ``1/propensity``: a failure seen after a
+    low-probability exposure stands for more households and must not be diluted
+    by the aggregate count. Receipts without an exposure (or whose exposure is
+    not yet recorded / later than the outcome) never enter the rate. The Kish
+    effective sample size records how much independent evidence the weighted
+    count carries, so a single sparse exposure cannot masquerade as a full
+    sample.
+    """
     if signal is None:
-        return 0, 0, None
-    exposures = {receipt['receipt'] for receipt in signal.exposure}
-    success_by_receipt = {receipt['receipt']:receipt['success'] for receipt in signal.outcome if receipt['receipt'] in exposures}
-    failed = sum(not achieved for achieved in success_by_receipt.values())
-    measured = len(success_by_receipt)
-    return measured, failed, failed/measured if measured else None
+        return HandoverRisk(0, 0, 0.0, 0.0, None)
+    exposures = _latest(signal.exposure)
+    outcomes = _latest(signal.outcome)
+    weight = failure_weight = squares = 0.0
+    measured = failed = 0
+    for receipt, outcome in outcomes.items():
+        exposure = exposures.get(receipt)
+        if exposure is None or exposure.get('at', 0) > outcome.get('at', 0):
+            continue
+        propensity = exposure.get('propensity', 1.0)
+        share = 1.0 / propensity if 0 < propensity <= 1 else 1.0
+        measured += 1
+        weight += share
+        squares += share * share
+        if not outcome.get('success'):
+            failed += 1
+            failure_weight += share
+    effective = weight * weight / squares if squares else 0.0
+    rate = failure_weight / weight if weight else None
+    return HandoverRisk(measured, failed, weight, effective, rate)
 
 
 def evaluate(hits, member, frame, states, intent):
@@ -36,17 +82,18 @@ def evaluate(hits, member, frame, states, intent):
         return trace + [refuse(hit, 'EXPERIMENT_PAIR_INCOMPLETE') for hit in candidates.values()]
     spec = treatment.row['fields']
     bucket = household_bucket(member.household, member.mutual_group)
-    n, failed, rate = handover_rate(states.get(treatment.row['key']))
+    risk = handover_risk(states.get(treatment.row['key']))
     reason = 'EXPERIMENT_ARM'
     if member.prior_campaign not in ('none', spec['campaign']):
         reason = 'OTHER_CAMPAIGN_HOLD'
     elif control.row['fields']['weight'] + spec['weight'] != 10_000:
         reason = 'ALLOCATION_NOT_CONSERVED'
-    elif rate is not None and n >= spec['min_events'] and rate >= spec['fail_limit']:
+    elif risk.rate is not None and risk.effective >= spec['min_events'] and risk.rate >= spec['fail_limit']:
         reason = 'HANDOVER_BREAKER_OPEN'
     pick = treatment if reason == 'EXPERIMENT_ARM' and bucket >= control.row['fields']['weight'] else control
-    result = allow(pick, reason, 1, active_route=pick.row['fields']['arm'], bucket=bucket, receipts=n,
-                   failures=failed, failure_rate=rate, allocation_group=member.mutual_group)
+    result = allow(pick, reason, 1, active_route=pick.row['fields']['arm'], bucket=bucket, receipts=risk.receipts,
+                   failures=risk.failures, failure_rate=risk.rate, effective_receipts=round(risk.effective, 6),
+                   evidence_weight=round(risk.weight, 6), allocation_group=member.mutual_group)
     trace.extend(refuse(hit, 'OTHER_ARM_ASSIGNED') for hit in candidates.values() if hit is not pick)
     return [result, *trace]
 
